@@ -25,7 +25,7 @@ struct State {
     u32 pc{}, status32{}, lp_start{}, lp_end{}, status32_l1{}, status32_l2{};
     u32 irq_lv12{}, irq_lev{}, irq_hint{}, int_vector_base{}, semaphore{}, debug{};
     u32 macmode{}, xmac0{}, xmac1{}, xmac2{};
-    u32 count0{}, control0{}, limit0{~0u};
+    u32 count0{}, control0{}, limit0{~0u}, count1{}, control1{}, limit1{~0u};
 };
 
 constexpr u32 kept_flags = Z | N | C | V | E1 | E2;
@@ -40,7 +40,9 @@ constexpr Word state_words[]{
     {"int_vector_base", &State::int_vector_base, 0x25, ~0x3FFu}, {"semaphore", &State::semaphore, 0x01, 0xF},
     {"debug", &State::debug, 0x05, 0}, {"macmode", &State::macmode, 0x41, 0}, {"xmac0", &State::xmac0, 0x44, 0},
     {"xmac1", &State::xmac1, 0x45, 0}, {"xmac2", &State::xmac2, 0x46, 0}, {"count0", &State::count0, 0x21, 0},
-    {"control0", &State::control0, 0x22, ~0u}, {"limit0", &State::limit0, 0x23, ~0u}};
+    {"control0", &State::control0, 0x22, ~0u}, {"limit0", &State::limit0, 0x23, ~0u},
+    {"count1", &State::count1, 0x100, 0}, {"control1", &State::control1, 0x101, ~0u},
+    {"limit1", &State::limit1, 0x102, ~0u}};
 // clang-format on
 
 // clang-format off
@@ -164,15 +166,17 @@ constexpr Result compute(Op op, u32 b, u32 c, u32 carry) {
 
 template <class M>
 struct Cpu : State {
-    Cpu(M &m, Timing &t, const State &start) : State{start}, memory{m}, timing{t}, count_zero{0 - u64{start.count0}} {}
+    Cpu(M &m, Timing &t, const State &start)
+        : State{start}, memory{m}, timing{t}, count_zero{0 - u64{start.count0}, 0 - u64{start.count1}} {}
 
     Cpu(const Cpu &) = delete;
-    std::map<u32, u32> auxiliary{{0x11, 0}, {0x48, 0}};
+    std::map<u32, u32> auxiliary{{0x11, 2}, {0x1A, 0}, {0x20, 0}, {0x48, 0xC2}, {0x58, 0}};
 
     u64 cycle() const { return slots + drift; }
 
     void step() {
-        const u32 requests = (memory.requests | 1u << irq_hint | (timer() ? 8u : 0u)) & ~7u;
+        const u32 requests =
+            (memory.requests | 1u << irq_hint | (timer(0) ? 1u << 3 : 0u) | (timer(1) ? 1u << 7 : 0u)) & ~7u;
         const u32 level2 = status32 & E2 ? requests & irq_lev : 0;
         const u32 level1 = status32 & E1 ? requests & ~irq_lev : 0;
         if (slots >= unguarded) {
@@ -183,8 +187,7 @@ struct Cpu : State {
         }
         if (asleep) return advance();
         const u32 first = half(pc), w = width(first);
-        fetch(pc, w == 2);
-        if (w == 4) fetch(pc + 2);
+        fetch(pc, w);
         if (!dual(Op{first >> 11 << 8 | bits(first, 5, 0)})) wait(mac_flags);
         slot = std::exchange(delayed, std::nullopt);
         following = slot ? slot->target : pc + w;
@@ -267,7 +270,7 @@ struct Cpu : State {
 
     void hold(u64 until) { drift = until > cycle() ? until - slots : drift; }
 
-    void fetch(u32 word, bool narrow = false) { wait(cycle() + timing.fetch(word, cycle(), narrow)); }
+    void fetch(u32 at, u32 len = 0) { wait(cycle() + timing.fetch(at, len, cycle())); }
 
     void interrupt(u32 vector, u32 level) {
         redirect(2);
@@ -280,16 +283,22 @@ struct Cpu : State {
         asleep = erring = false;
     }
 
-    u64 count_zero;
+    std::array<u64, 2> count_zero;
 
-    bool timer() const { return bit(control0, 0) && s64(cycle() - count_zero) >= s64(limit0) + 2; }
+    u32 limit(u32 n) const { return n ? limit1 : limit0; }
 
-    u32 counted(u64 cycle) const { return u32((cycle - count_zero) % (u64{limit0} + 1)); }
+    bool timer(u32 n) const {
+        return bit(n ? control1 : control0, 0) && s64(cycle() - count_zero[n]) >= s64(limit(n)) + 2;
+    }
+
+    u32 counted(u32 n, u64 cycle) const { return u32((cycle - count_zero[n]) % (u64{limit(n)} + 1)); }
 
     void halt(u32 why) {
         status32 |= H, debug |= why;
-        const u32 shown = counted(cycle() + 3);
-        count0 = shown == limit0 ? 0 : shown;
+        for (const u32 n : {0u, 1u}) {
+            const u32 shown = counted(n, cycle() + 3);
+            (n ? count1 : count0) = shown == limit(n) ? 0 : shown;
+        }
     }
 
     u32 half(u32 at) { return memory.load(at, 2); }
@@ -303,13 +312,15 @@ struct Cpu : State {
     u32 long_immediate() {
         if (!immediate) {
             const u32 from = slot && slot->compared ? pc + width(half(pc)) : std::exchange(following, following + 4);
-            fetch(from), fetch(from + 2);
+            fetch(from);
             immediate = half(from) << 16 | half(from + 2);
         }
         return *immediate;
     }
 
     static u32 cell(u32 n) { return n < 32 || n >= acc1 ? n : bit(n, bit(n, 4) ? 2 : 3) ? 40 : 32; }
+
+    u32 stored(u32 number) const { return auxiliary.contains(number) ? auxiliary.at(number) : 0; }
 
     enum class Way { alu, early, late };
     std::array<u32, 2> glimpse{};
@@ -370,8 +381,8 @@ struct Cpu : State {
         const u32 base = get(fb, Way::early), at = address(aa, zz, base, offset);
         const u32 bytes = zz == 0 ? 4 : zz == 1 ? 1 : 2, aligned = at & ~(bytes - 1);
         if (a < 32) wait(ready[a]);
-        wait(timing.admit(cycle()));
-        ready[cell(a)] = timing.access(aligned, false, uncached, cycle()) + 3 + (a >= 32);
+        wait(timing.admit(cycle(), false, uncached, aligned));
+        ready[cell(a)] = timing.access(aligned, false, uncached, cycle()) + timing.load_use + (a >= 32);
         const u32 value = memory.load(aligned, bytes);
         if (aa == 1 || aa == 2) set(fb, base + offset);
         set(a, extend ? sext(value, int(8 * bytes)) : value, true);
@@ -380,7 +391,7 @@ struct Cpu : State {
     void store_from(u32 value, u32 fb, u32 offset, u32 aa, u32 zz, bool uncached = false) {
         const u32 base = get(fb, Way::early), at = address(aa, zz, base, offset);
         const u32 bytes = zz == 1 ? 1 : zz == 2 ? 2 : 4, aligned = at & ~(bytes - 1);
-        wait(timing.admit(cycle()));
+        wait(timing.admit(cycle(), true, uncached, aligned));
         timing.access(aligned, true, uncached, cycle());
         memory.store(aligned, bytes, std::rotl(value, int(8 * (at - aligned))));
         if (aa == 1 || aa == 2) set(fb, base + offset);
@@ -698,11 +709,20 @@ struct Cpu : State {
         0x1203, 0x203, 1, 1, 2, 0, 2};
     // clang-format on
 
+    u32 cache_ram(const Cache &cache, u32 selected, u32 which) {
+        const u32 set = selected >> 4 & 511, l = cache.line[set][selected >> 13 & 3];
+        const u32 address = l ? (l & ~(Cache::valid | Cache::dirty)) << 4 : set << 4;
+        if (which == 0) return address | (l ? 1 : 0) | (l & Cache::dirty ? 4 : 0);
+        if (which == 1) return cache.victim[set] & 3;
+        return l ? memory.load(address | (selected & 12), 4) : 0;
+    }
+
+  public:
     u32 aux(u32 number) {
         if (number == 0x00)
-            return (status32 & (Z | N | C | V)) << 20 | (status32 & (E1 | E2)) << 25 | (aux(0x06) >> 2 & 0xFFFFFF);
-        if (number == 0x06) return pc + width(half(pc));
-        if (number == 0x21) return counted(cycle() + 2);
+            return (status32 & (Z | N | C | V)) << 20 | (status32 & (E2 | E1 | H)) << 25 | (aux(0x06) >> 2 & 0xFFFFFF);
+        if (number == 0x06) return status32 & H ? pc : pc + width(half(pc));
+        if (number == 0x21 || number == 0x100) return counted(number == 0x100, cycle() + 2);
         for (const Word &s : state_words)
             if (s.number == number) {
                 u32 value = this->*s.field;
@@ -710,8 +730,8 @@ struct Cpu : State {
                 return value;
             }
         if (number - 0x64 < build_configuration.size()) return build_configuration[number - 0x64];
-        if (number >= 0x1B && number <= 0x1D) drift += 3;
-        if (number >= 0x59 && number <= 0x5B) drift += 4;
+        if (number - 0x1B < 3) return drift += 3, cache_ram(timing.code, stored(0x1A), number - 0x1B);
+        if (number - 0x59 < 3) return drift += 4, cache_ram(timing.data, stored(0x58), number - 0x59);
         return auxiliary.contains(number) ? auxiliary.at(number) : 0x0D010112;
     }
 
@@ -722,7 +742,8 @@ struct Cpu : State {
         case 0x10: return timing.code.clear();
         case 0x12: return void(arrive(r[mhi], value, 2));
         case 0x19: return timing.code.drop(value);
-        case 0x21: return void(count_zero = cycle() + 3 - value);
+        case 0x21: return void(count_zero[0] = cycle() + 3 - value);
+        case 0x100: return void(count_zero[1] = cycle() + 3 - value);
         case 0x41:
             return void(macmode = value & 3 ? macmode & ~(value & 1 ? ACC * 0x21 : 0) & ~(value & 2 ? SAT * 0x21 : 0)
                                             : value & 0x7FFC);
@@ -731,13 +752,14 @@ struct Cpu : State {
         case 0x45: return accumulator(true, s32(value));
         case 0x46: return accumulator(false, s32(value));
         case 0x47: return timing.data.clear();
-        case 0x4A: return wait(timing.completed), timing.data.drop(value);
+        case 0x4A: return wait(timing.pending[1].done), timing.data.drop(value);
         case 0x4B: return void(timing.data.clean());
         case 0x201: return void(arrive(irq_hint, value & 0x1F, 3));
         }
         for (const Word &s : state_words)
             if (s.number == number && s.mask) return void(this->*s.field = value & s.mask);
         if (const auto it = auxiliary.find(number); it != auxiliary.end()) it->second = value;
+        if (number == 0x48) timing.data.hits_advance = !bit(value, 3);
     }
 };
 

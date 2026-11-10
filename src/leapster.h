@@ -265,7 +265,7 @@ struct Board {
         case raster.first: return scan();
         case rtc_count.first: return seconds();
         case blit_status.first: return blit_flags | (blit_done > now && !blit_start ? 1 : 0);
-        case straps.first: return 0x0BFFFFFF;
+        case straps.first: return 0x0BFFFFFF | (cart.empty() ? 1u << 26 : 0);
         case fetch_address.first: return timing.asked;
         default: return std::nullopt;
         }
