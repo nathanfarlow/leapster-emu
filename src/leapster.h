@@ -23,7 +23,7 @@ struct Board {
 
     Board(Timing &t, const std::vector<u8> &b, const std::vector<u8> &c)
         : eeprom{std::vector<u8>(cartridge_eeprom(c), 0xFF), std::vector<u8>(256, 0xFF)}, timing{t},
-          bios{tiled(b, 0x200000)}, cart{tiled(c, 0x800000)} {
+          bios{tiled(b, 0x200000)}, cart{tiled(c, 0x1000000)} {
         t.divider = &registers.words[clock_speed.first];
         t.sdram_config = &registers.words[sdram_config.first];
         for (u32 n = 0; n < 12; ++n) t.chip_select[n] = &registers.words[csn_ctrl.first + 4 * n];
@@ -33,6 +33,8 @@ struct Board {
 
     std::array<std::vector<u8>, 4> eeprom;
     u32 buttons{};
+    bool power_button{};
+    u64 switched_off{};  // when the program wrote the off strobe
     std::optional<std::array<u16, 2>> touch;
 
     void stylus(u32 x, u32 y) {
@@ -54,7 +56,7 @@ struct Board {
         return pixels;
     }
 
-    u32 load(u32 at, u32 bytes) {
+    u32 load(u32 at, u32 bytes, Access = Access::uncached) {
         if (const u8 *p = memory(at & -bytes)) return little(p, bytes);
         if (mmio(at)) {
             const std::optional<u32> word = live(at & ~3u);
@@ -65,13 +67,23 @@ struct Board {
         return at >= 0xC0000000 || (at >= 0x0C000000 && at < 0x28000000) ? ones(bytes) : 0;
     }
 
-    void store(u32 at, u32 bytes, u32 value) {
+    void store(u32 at, u32 bytes, u32 value, Access = Access::uncached) {
         if (mmio(at)) return write(at, bytes, value);
         if (at >> 29 == 6) {
             if (!flash_wide())
                 for (; bytes--; value >>= 8) program(at++, u8(value));
         } else if (u8 *p = ram(at & -bytes))
             for (; bytes--; value >>= 8) *p++ = u8(value);
+    }
+
+    static u32 cartridge_eeprom(const std::vector<u8> &cart) {  // the EEpromMPI resource's fields, in order
+        for (std::size_t at = 0; at + 24 <= cart.size(); at += 4) {
+            const u8 *p = &cart[at];
+            if (little(p, 4) == 0x100 && p[4] == 1 && p[5] == 0 && little(p + 12, 4) == 0x2000 &&
+                little(p + 16, 4) == 100 && little(p + 20, 4) - 1 < 0x800)
+                return little(p + 20, 4);
+        }
+        return 0;
     }
 
     u32 requests{};
@@ -92,7 +104,7 @@ struct Board {
 
     u8 *memory(u32 at) {
         if (at >> 30 == 1 || at < 0x80000) return bios.empty() ? nullptr : &bios[at & 0x1FFFFF];
-        if (at >> 30 == 2) return cart.empty() ? nullptr : &cart[at & 0x7FFFFF];
+        if (at >> 30 == 2) return cart.empty() ? nullptr : &cart[at & 0xFFFFFF];
         if (at >> 29 == 6) return flash_id || flash_wide() || now < flash_ready ? nullptr : &flash[at & 0x7FFFF];
         return at >> 12 == 0x0303F ? nullptr : ram(at);
     }
@@ -176,16 +188,6 @@ struct Board {
 
     u32 seconds() const { return clock >> 31 ? clock + u32(now / tick_clocks - clock_set / tick_clocks) : clock; }
 
-    static u32 cartridge_eeprom(const std::vector<u8> &cart) {  // the EEpromMPI resource's fields, in order
-        for (std::size_t at = 0; at + 24 <= cart.size(); at += 4) {
-            const u8 *p = &cart[at];
-            if (little(p, 4) == 0x100 && p[4] == 1 && p[5] == 0 && little(p + 12, 4) == 0x2000 &&
-                little(p + 16, 4) == 100 && little(p + 20, 4) - 1 < 0x800)
-                return little(p + 20, 4);
-        }
-        return 0;
-    }
-
     std::array<u64, 4> port_busy{}, writing{};
     u64 eeprom_ready{};
     u32 eeprom_byte{};
@@ -265,7 +267,7 @@ struct Board {
         case raster.first: return scan();
         case rtc_count.first: return seconds();
         case blit_status.first: return blit_flags | (blit_done > now && !blit_start ? 1 : 0);
-        case straps.first: return 0x0BFFFFFF | (cart.empty() ? 1u << 26 : 0);
+        case straps.first: return (0x0BFFFFFF | (cart.empty() ? 1u << 26 : 0)) & ~(power_button ? 1u << 21 : 0u);
         case fetch_address.first: return timing.asked;
         default: return std::nullopt;
         }
@@ -300,6 +302,7 @@ struct Board {
             if (lanes & 0xF0000) pending |= 1u << 12;
         }
         if (word == rtc_count.first) clock = value, clock_set = now;
+        if (word == rtc_control.first && lanes & 0x100 && !switched_off) switched_off = now;
         if (word == frc_power.first && value >> 31 && !(registers[pixel_format] >> 31)) epoch = now;
         if (word == blit_command.first && (value & 0xFF) == 0x1B) {
             blit_start = now - (now - epoch) % frame_clocks + frame_clocks;
@@ -315,7 +318,8 @@ struct Board {
         if (blit_start && now >= blit_start) {
             const u32 from = registers[blit_source], to = display + (registers[blit_destination] & 0xFFFF);
             const u32 length = registers[blit_longs] * 4 * registers[blit_lines];
-            for (u32 n = 0; n < length; ++n) sram[(to + n) & 0xFFFF] = memory(from + n) ? *memory(from + n) : 0;
+            const bool readable = from >> 30 != 2;  // the engine reads RAM, not the cartridge
+            for (u32 n = 0; n < length; ++n) sram[(to + n) & 0xFFFF] = readable && memory(from + n) ? *memory(from + n) : 0;
             blit_start = 0;
         }
         if (blit_done && !blit_start && now >= blit_done) blit_done = 0, blit_flags |= 0x0C, pending |= 1u << 14;

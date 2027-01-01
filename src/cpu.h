@@ -301,7 +301,7 @@ struct Cpu : State {
         }
     }
 
-    u32 half(u32 at) { return memory.load(at, 2); }
+    u32 half(u32 at) { return memory.load(at, 2, Access::fetch); }
 
     static u32 word(u32 at) { return at >> 2 << 2; }
 
@@ -383,7 +383,7 @@ struct Cpu : State {
         if (a < 32) wait(ready[a]);
         wait(timing.admit(cycle(), false, uncached, aligned));
         ready[cell(a)] = timing.access(aligned, false, uncached, cycle()) + timing.load_use + (a >= 32);
-        const u32 value = memory.load(aligned, bytes);
+        const u32 value = memory.load(aligned, bytes, uncached ? Access::uncached : Access::cached);
         if (aa == 1 || aa == 2) set(fb, base + offset);
         set(a, extend ? sext(value, int(8 * bytes)) : value, true);
     }
@@ -393,7 +393,8 @@ struct Cpu : State {
         const u32 bytes = zz == 1 ? 1 : zz == 2 ? 2 : 4, aligned = at & ~(bytes - 1);
         wait(timing.admit(cycle(), true, uncached, aligned));
         timing.access(aligned, true, uncached, cycle());
-        memory.store(aligned, bytes, std::rotl(value, int(8 * (at - aligned))));
+        memory.store(aligned, bytes, std::rotl(value, int(8 * (at - aligned))),
+                     uncached ? Access::uncached : Access::cached);
         if (aa == 1 || aa == 2) set(fb, base + offset);
     }
 
@@ -714,7 +715,7 @@ struct Cpu : State {
         const u32 address = l ? (l & ~(Cache::valid | Cache::dirty)) << 4 : set << 4;
         if (which == 0) return address | (l ? 1 : 0) | (l & Cache::dirty ? 4 : 0);
         if (which == 1) return cache.victim[set] & 3;
-        return l ? memory.load(address | (selected & 12), 4) : 0;
+        return l ? memory.load(address | (selected & 12), 4, Access::cached) : 0;
     }
 
   public:

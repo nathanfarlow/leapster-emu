@@ -23,6 +23,8 @@ constexpr Region region(u32 at) {
     return page[at >> 12 & 15];
 }
 
+enum class Access { fetch, cached, uncached };
+
 struct Cost { u32 core, fixed; };
 
 struct Cache {

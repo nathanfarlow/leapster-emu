@@ -118,7 +118,7 @@ struct Audio {
 
     u8 rom(u32 at) const {
         if (at >> 30 == 1 || at < 0x80000) return bios.empty() ? u8(0x55) : bios[at & 0x1FFFFF];
-        return at >> 30 == 2 && !cart.empty() ? cart[at & 0x7FFFFF] : u8(0x55);
+        return at >> 30 == 2 && !cart.empty() ? cart[at & 0xFFFFFF] : u8(0x55);
     }
 
     enum : u32 {
